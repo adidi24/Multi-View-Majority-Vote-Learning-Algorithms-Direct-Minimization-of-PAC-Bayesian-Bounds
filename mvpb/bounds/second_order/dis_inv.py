@@ -10,6 +10,8 @@ from ..cocob_optim import COCOB
 
 from mvpb.util import uniform_distribution
 from ..tools import (renyi_divergence as rd,
+                        mv_quadratic_stat,
+                        quadratic_stat,
                         kl,
                         kl_inv,
                         klInvFunction,
@@ -97,11 +99,7 @@ def compute_mv_loss(grisks_views, dS_views, posterior_Qv, posterior_rho, prior_P
     emp_mv_risk = torch.sum(torch.stack(emp_risks) * softmax_posterior_rho)
     
     # Compute the empirical disagreement
-    dS_v = torch.zeros((nb_views, nb_views), device=dS_views.device)
-    for i in range(nb_views):
-        for j in range(nb_views):
-            dS_v[i, j] = torch.sum(torch.sum(dS_views[i, j]*softmax_posterior_Qv[i], dim=0) * softmax_posterior_Qv[j], dim=0)
-    dS_mv =  torch.sum(torch.sum(dS_v*softmax_posterior_rho, dim=0) * softmax_posterior_rho, dim=0)
+    dS_mv = mv_quadratic_stat(dS_views, softmax_posterior_Qv, softmax_posterior_rho)
 
     if alpha_v is not None:
         # Compute the Rényi divergences with view-specific alpha
@@ -249,7 +247,7 @@ def compute_loss(emp_risks, emp_dis, posterior_Q, prior_P, ng, nd, delta, alpha=
     emp_risk = torch.sum(emp_risks * softmax_posterior_Q)
     
     # Compute the empirical disagreement
-    emp_disagreement = torch.sum(torch.sum(emp_dis * softmax_posterior_Q, dim=0) * softmax_posterior_Q)
+    emp_disagreement = quadratic_stat(emp_dis, softmax_posterior_Q)
 
     if alpha != 1:
         # Compute the Rényi divergence

@@ -185,8 +185,6 @@ def optimizeKLinv_mv_torch(emp_risks_views, ng, device, max_iter=1000, delta=0.0
             break
     
         prev_loss = loss.item()  # Update the previous loss with the current loss
-        # Optionnel: Afficher la perte pour le suivi
-        # print(f"Iteration: {i},\t Loss: {loss.item()}")
 
     # After the optimization
     with torch.no_grad():

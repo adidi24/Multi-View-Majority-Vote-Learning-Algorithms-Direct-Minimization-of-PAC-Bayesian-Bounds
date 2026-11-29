@@ -12,6 +12,8 @@ from ..cocob_optim import COCOB
 
 from mvpb.util import uniform_distribution
 from ..tools import (renyi_divergence as rd,
+                        mv_quadratic_stat,
+                        quadratic_stat,
                         kl,
                         LogBarrierFunction as lbf,
                         solve_kl_sup)
@@ -30,7 +32,7 @@ def TND_MV(eS_mv, n, DIV_QP, DIV_rhopi, delta=0.05):
         - float: The computed bound.
     """
     rhs   = ( 2.0*(DIV_QP + DIV_rhopi) + log(2.0*sqrt(n)/delta)) / n
-    ub_tr = min(0.25, solve_kl_sup(eS_mv, rhs))
+    ub_tr = solve_kl_sup(eS_mv, rhs)  # raw majorant; the learner caps the final bound at 1
     return 4*ub_tr
 
 def TND(eS, n, DIV_QP, delta=0.05):
@@ -46,7 +48,7 @@ def TND(eS, n, DIV_QP, delta=0.05):
         - float: The computed bound.
     """
     rhs   = ( 2.0*DIV_QP + log(2.0*sqrt(n)/delta) ) / n
-    ub_tr = min(0.25, solve_kl_sup(eS, rhs))
+    ub_tr = solve_kl_sup(eS, rhs)  # raw majorant; the learner caps the final bound at 1
     return 4*ub_tr
 
 def compute_mv_loss(eS_views, posterior_Qv, posterior_rho, prior_Pv, prior_pi, n, delta, lamb=None, alpha=1.1, alpha_v=None):
@@ -78,11 +80,7 @@ def compute_mv_loss(eS_views, posterior_Qv, posterior_rho, prior_Pv, prior_pi, n
     softmax_posterior_rho = torch.exp(log_softmax_posterior_rho)
 
     # Compute the empirical joint error
-    eS_v = torch.zeros((nb_views, nb_views), device=eS_views.device)
-    for i in range(nb_views):
-        for j in range(nb_views):
-            eS_v[i, j] = torch.sum(torch.sum(eS_views[i, j]*softmax_posterior_Qv[i], dim=0) * softmax_posterior_Qv[j])
-    eS_mv =  torch.sum(torch.sum(eS_v*softmax_posterior_rho, dim=0) * softmax_posterior_rho)
+    eS_mv = mv_quadratic_stat(eS_views, softmax_posterior_Qv, softmax_posterior_rho)
 
     if alpha_v is not None:
         # Compute the Rényi divergences with view-specific alpha
@@ -238,7 +236,7 @@ def compute_loss(eS, posterior_Q, prior_P, n, delta, lamb=None, alpha=1):
     softmax_posterior_Q = torch.exp(log_softmax_posterior_Q)
     
     # Compute the empirical risk
-    eS = torch.sum(torch.sum(eS * softmax_posterior_Q, dim=0)*softmax_posterior_Q)
+    eS = quadratic_stat(eS, softmax_posterior_Q)
 
     if alpha != 1:
         # Compute the Rényi divergence

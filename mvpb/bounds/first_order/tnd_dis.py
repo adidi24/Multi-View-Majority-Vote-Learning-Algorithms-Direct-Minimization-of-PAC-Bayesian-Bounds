@@ -13,6 +13,8 @@ from ..cocob_optim import COCOB
 
 from mvpb.util import uniform_distribution
 from ..tools import (renyi_divergence as rd,
+                        mv_quadratic_stat,
+                        quadratic_stat,
                         kl,
                         LogBarrierFunction as lbf,
                         solve_kl_sup)
@@ -38,7 +40,7 @@ def TND_DIS_MV(eS, dS, ne, nd, DIV_QP, DIV_rhopi, delta=0.05):
     
     d_rhs = ( 2.0*(DIV_QP + DIV_rhopi) + log(4.0*sqrt(nd)/delta) ) / nd
     d_ub  = solve_kl_sup(dS, d_rhs)
-    return min(1.0, 2*t_ub +  d_ub)
+    return 2*t_ub + d_ub  # raw majorant; the learner caps the final bound at 1
 
 def TND_DIS(eS, dS, ne, nd, DIV_QP, delta=0.05):
     """ Majority vote bound using Rényi divergence
@@ -59,7 +61,7 @@ def TND_DIS(eS, dS, ne, nd, DIV_QP, delta=0.05):
     
     d_rhs = ( 2.0*DIV_QP + log(4.0*sqrt(nd)/delta) ) / nd
     d_lb  = solve_kl_sup(dS, d_rhs)
-    return min(1.0, 2*t_ub + d_lb)
+    return 2*t_ub + d_lb  # raw majorant; the learner caps the final bound at 1
 
 
 def compute_mv_loss(eS_views, dS_views, posterior_Qv, posterior_rho, prior_Pv, prior_pi, nt, nd, delta, lamb1=None, lamb2=None, alpha=1.1, alpha_v=None):
@@ -94,18 +96,10 @@ def compute_mv_loss(eS_views, dS_views, posterior_Qv, posterior_rho, prior_Pv, p
     softmax_posterior_rho = torch.exp(log_softmax_posterior_rho)
 
     # Compute the empirical joint error
-    eS_v = torch.zeros((nb_views, nb_views), device=eS_views.device)
-    for i in range(nb_views):
-        for j in range(nb_views):
-            eS_v[i, j] = torch.sum(torch.sum(eS_views[i, j]*softmax_posterior_Qv[i], dim=0) * softmax_posterior_Qv[j], dim=0)
-    eS_mv =  torch.sum(torch.sum(eS_v*softmax_posterior_rho, dim=0) * softmax_posterior_rho, dim=0)
+    eS_mv = mv_quadratic_stat(eS_views, softmax_posterior_Qv, softmax_posterior_rho)
     
     # Compute the empirical disagreement
-    dis_v = torch.zeros((nb_views, nb_views), device=dS_views.device)
-    for i in range(nb_views):
-        for j in range(nb_views):
-            dis_v[i, j] = torch.sum(torch.sum(dS_views[i, j]*softmax_posterior_Qv[i], dim=0) * softmax_posterior_Qv[j], dim=0)
-    dS_mv =  torch.sum(torch.sum(dis_v*softmax_posterior_rho, dim=0) * softmax_posterior_rho, dim=0)
+    dS_mv = mv_quadratic_stat(dS_views, softmax_posterior_Qv, softmax_posterior_rho)
 
     if alpha_v is not None:
         # Compute the Rényi divergences with view-specific alpha
@@ -281,10 +275,10 @@ def compute_loss(eS, dS, posterior_Q, prior_P, ne, nd, delta, lamb1=None, lamb2=
     softmax_posterior_Q = torch.exp(log_softmax_posterior_Q)
     
     # Compute the empirical joint error
-    eS = torch.sum(torch.sum(eS * softmax_posterior_Q, dim=0) * softmax_posterior_Q)
+    eS = quadratic_stat(eS, softmax_posterior_Q)
     
     # Compute the empirical disagreement
-    dS = torch.sum(torch.sum(dS * softmax_posterior_Q, dim=0) * softmax_posterior_Q)
+    dS = quadratic_stat(dS, softmax_posterior_Q)
     
     if alpha != 1:
         # Compute the Rényi divergence

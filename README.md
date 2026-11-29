@@ -66,6 +66,20 @@ Run the cells in the following notebooks:
 > All our results can also be found in .csv format under the results directory.
 > We will move the results to DAGsHub storage later.
 
+## Revised paper bounds
+
+The learners and experiment scripts accept `version="paper"` (CLI `--version paper`). Existing calls use `legacy`. On a fitted learner, pass the same independent `labeled_data=(X_cert, y_cert)`, `incl_oob=False`, `alpha`, and confidence options to `optimize_Q` / `optimize_rho` and `bound`. Extra unlabeled observations used for disagreement must be independent of voter fitting and distinct from the labeled observations. The sampling assumption applies to the underlying observational units.
+
+The ten trainable objectives use the same formula during optimization and reporting. PBkl, TND, TND_DIS and DIS minimize the lambda/gamma expressions analytically at each posterior (also when the historical `optimise_lambda_gamma` flag is passed). Their `_inv` variants use closed binary-kl intervals. Cbound and DIS require binary labels. C_TND uses the upper variance and lower margin gap and returns one when the upper Gibbs risk reaches one half. The appendix Gibbs-risk functions are `mcallester_gibbs` and `catoni_gibbs` in `mvpb.bounds.paper`. Catoni's parameter must be fixed independently of the certification sample.
+
+For an individual bound the default budget is shared over its distinct losses. `simultaneous=True` gives each of risk, joint error and disagreement one third of the budget, allowing selection across these vote bounds for the same voter family, priors and samples. The runner uses this setting. Each single-view or concatenated baseline has its own certificate.
+
+```sh
+python experiments/run_experiments.py --version paper --dataset mfeat-large --task ovo:4:9 --configs stump --s-labeled 0.5 --alphas 1 --bounds C_TND --constraint-method barrier_growing
+```
+
+The paper runner reserves `--cert-fraction` of the labeled observations for certification (default 0.5), fits preprocessing and voters on the rest, uses paired seeds by default and writes to a separate `paper/` subtree of the output directory. Trees use the configured feature fraction. For C_TND, choose `barrier` (fixed), `barrier_growing` or `cooper_nupi`. The growing schedule starts at 1, multiplies by 1.5 every 25 updates and caps at 100. These are configurable learner defaults (`t_start`, `t_growth`, `t_interval`, `t`). Both barriers and Cooper use the same C_TND objective and signed residual, upper Gibbs risk minus one half. Certificates are evaluated at the final posterior without the training penalty.
+
 ## Acknowledgements
 
 The `mvpb` package is slightly inspired by the implementation from <https://github.com/StephanLorenzen/MajorityVoteBounds.git>.

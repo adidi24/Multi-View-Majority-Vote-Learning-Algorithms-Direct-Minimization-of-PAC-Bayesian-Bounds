@@ -36,7 +36,7 @@ def PBkl(empirical_gibbs_risk, m, DIV_QP, delta=0.05):
 
     xi_m = 2*sqrt(m)
     right_hand_side = ( DIV_QP + log( xi_m / delta ) ) / m
-    sup_R = min(1.0, solve_kl_sup(empirical_gibbs_risk, right_hand_side))
+    sup_R = solve_kl_sup(empirical_gibbs_risk, right_hand_side)  # raw majorant; the learner caps the final bound at 1
 
     return 2 * sup_R
 
@@ -61,7 +61,7 @@ def PBkl_MV(empirical_gibbs_risk, m, DIV_QP, DIV_rhopi, delta=0.05):
     xi_m = 2*sqrt(m)
     right_hand_side = (DIV_QP + DIV_rhopi + log( xi_m / delta ) ) / m
     # print(f"{right_hand_side=}, {empirical_gibbs_risk=}")
-    sup_R = min(0.5, solve_kl_sup(empirical_gibbs_risk, right_hand_side))
+    sup_R = solve_kl_sup(empirical_gibbs_risk, right_hand_side)  # raw majorant; the learner caps the final bound at 1
 
     return 2 * sup_R
 

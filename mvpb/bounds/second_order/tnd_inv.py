@@ -12,6 +12,8 @@ from ..cocob_optim import COCOB
 
 from mvpb.util import uniform_distribution
 from ..tools import (renyi_divergence as rd,
+                        mv_quadratic_stat,
+                        quadratic_stat,
                         kl,
                         kl_inv,
                         klInvFunction,
@@ -87,11 +89,7 @@ def compute_mv_loss(eS_views, posterior_Qv, posterior_rho, prior_Pv, prior_pi, n
     softmax_posterior_rho = torch.exp(log_softmax_posterior_rho)
 
     # Compute the empirical joint error
-    eS_v = torch.zeros((nb_views, nb_views), device=eS_views.device)
-    for i in range(nb_views):
-        for j in range(nb_views):
-            eS_v[i, j] = torch.sum(torch.sum(eS_views[i, j]*softmax_posterior_Qv[i], dim=0) * softmax_posterior_Qv[j])
-    eS_mv =  torch.sum(torch.sum(eS_v*softmax_posterior_rho, dim=0) * softmax_posterior_rho)
+    eS_mv = mv_quadratic_stat(eS_views, softmax_posterior_Qv, softmax_posterior_rho)
 
     if alpha_v is not None:
         # Compute the Rényi divergences with view-specific alpha
@@ -227,7 +225,7 @@ def compute_loss(eS, posterior_Q, prior_P, n, delta, alpha=1):
     softmax_posterior_Q = torch.exp(log_softmax_posterior_Q)
     
     # Compute the empirical risk
-    eS = torch.sum(torch.sum(eS * softmax_posterior_Q, dim=0)*softmax_posterior_Q)
+    eS = quadratic_stat(eS, softmax_posterior_Q)
 
     if alpha != 1:
         # Compute the Rényi divergence

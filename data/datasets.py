@@ -378,13 +378,11 @@ class ReutersEN:
         return np.array(affectations, dtype=int)
 
     def get_data(self, **kwargs):
+        # The raw features are returned. The chi-squared selection used to be fitted here on the whole
+        # dataset (test labels included) before any split, which leaked labels. `select_chi2` is now the
+        # number of features each voter selects on its own in-bag sample (learner argument `select_k`).
         Xs = self.load_data()
         y = self.load_affectations()
-        if self.select_chi2 is not None:
-            for i, X in enumerate(Xs): 
-                print(f"Extracting {self.select_chi2} best features by a chi-squared test")
-                ch2 = SelectKBest(chi2, k=self.select_chi2)
-                Xs[i] = ch2.fit_transform(X, y)
         Xs_train, y_train, Xs_test, y_test = train_test_split(Xs, y)
         return Xs_train, y_train, Xs_test, y_test
     
@@ -506,24 +504,21 @@ class NUS_WIDE_OBJECT:
         
         self.views = []
 
-    def load_data(self):
+    def load_data(self, concept=None):
         dataset = []
         y_train, y_test = [], []
         train_set, test_set = [], []
 
-        for file in  self.nus_features_files_path:
-            view = file.split('_')[1].split('.')[0]
-            with open(f"{self.dataset_path}low level features/{file}", 'r') as f:
-                data = []
-                for line in f.readlines():
-                    data.append([float(x) for x in line.split()])
-                if 'Train' in file:
-                    train_set.append(np.array(data))
-                else:
-                    test_set.append(np.array(data))
-                self.views.append(view)
+        self.views = []
+        for file in self.nus_features_files_path:
+            matrix = np.loadtxt(os.path.join(self.dataset_path, "low level features", file), ndmin=2)
+            split = train_set if 'Train' in file else test_set
+            split.append(matrix)
+            self.views.append(file.split('_')[1].split('.')[0])
         
         for file in self.nus_labels_files_path:
+            if concept is not None and file not in (concept+"Train.txt", concept+"Test.txt"):
+                continue
             with open(f"{self.dataset_path}ground truth/{file}", 'r') as f:
                 data = []
                 for line in f.readlines():
@@ -535,7 +530,11 @@ class NUS_WIDE_OBJECT:
         
         for xtr, xts in zip(train_set, test_set):
             dataset.append(np.concatenate([xtr[:,:-1], xts[:,:-1]], axis=0))
+        if concept is not None and (len(y_train) != 1 or len(y_test) != 1):
+            raise ValueError(f"missing NUS label {concept!r}")
         labels = np.concatenate([y_train, y_test], axis=1).transpose()
+        if concept is not None:
+            return dataset, labels[:, 0]
         
         # Remove labels with less than min_pos_samples positive samples
         selected_labels = np.where(labels.sum(axis=0) > self.min_pos_samples)[0]
@@ -543,8 +542,8 @@ class NUS_WIDE_OBJECT:
         
         return dataset, labels
 
-    def get_data(self, selected_label=0):
-        Xs, y = self.load_data()
+    def get_data(self, selected_label=0, concept=None):
+        Xs, y = self.load_data(concept)
         if y.ndim == 2:
             y = y[:, selected_label]
         # Xs_balanced, y_balanced = balance_dataset(Xs, y)
@@ -595,16 +594,16 @@ class PTB_XL_plus:
                 labels = pd.read_csv(self.dataset_path+file, index_col='ecg_id')
                 labels.sort_values(by='ecg_id', inplace=True)
 
-        # Merge all dataframes on the index (ecg_id)
-        merged_df = pd.merge(dataset[0], dataset[1], on='ecg_id')
-        for df in dataset[2:]:
-            merged_df = pd.merge(merged_df, df, on='ecg_id')
-
-        for i, data in enumerate(dataset):
-            dataset[i] = data.loc[merged_df.index] #.dropna(axis=1)
-
-        # Extract the labels
-        labels = labels.loc[merged_df.index].to_numpy().ravel()
+        # Align ECGs by identifier. Joining thousands of feature columns solely
+        # to discard them and keep the row index needlessly duplicates the data.
+        if any(not frame.index.is_unique for frame in [*dataset, labels]):
+            raise ValueError("PTB expects one row per ecg_id in each view and label table")
+        ecg_ids = dataset[0].index
+        for view in dataset[1:]:
+            ecg_ids = ecg_ids.intersection(view.index, sort=False)
+        dataset = [view.loc[ecg_ids] for view in dataset]
+        self.ecg_ids_ = np.asarray(ecg_ids)
+        labels = labels.loc[ecg_ids].to_numpy().ravel()
         self.le.fit(labels)
         labels = self.le.transform(labels)
         return dataset, labels
@@ -627,11 +626,33 @@ class PTB_XL_plus:
                         dataset[i][col] = column.fillna(column.median())
             dataset[i] = dataset[i].to_numpy()
 
-    def get_data(self, **kwargs):
+    def get_data(self, raw=False, with_ids=False, **kwargs):
+        """with_ids=True appends the ecg_id of each row as a last (n, 1) view, split like the features."""
         Xs, y = self.load_data()
-        self.clear_missing_values(Xs)
+        if raw:
+            Xs = [view.select_dtypes(include=[np.number]).to_numpy() for view in Xs]
+        else:
+            self.clear_missing_values(Xs)
+        if with_ids:
+            Xs = Xs + [self.ecg_ids_.reshape(-1, 1)]
         Xs_train, y_train, Xs_test, y_test = train_test_split(Xs, y)
         return Xs_train, y_train, Xs_test, y_test
+
+    def patient_ids(self, ecg_ids):
+        """
+        patient_id of each ECG, from the PTB-XL 1.0.3 metadata (ptbxl_database.csv, PhysioNet), stored in
+        data/PTB-XL-meta/ (outside the feature directory, whose files are all read as views or labels).
+        Several ECGs of one patient must stay in the same part of every split (patient-level i.i.d. units).
+        """
+        path = os.path.join(os.path.dirname(os.path.normpath(self.dataset_path)), "PTB-XL-meta", "ptbxl_database.csv")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"{path} is missing: download https://physionet.org/files/ptb-xl/1.0.3/ptbxl_database.csv")
+        meta = pd.read_csv(path, usecols=["ecg_id", "patient_id"]).set_index("ecg_id")["patient_id"]
+        ecg_ids = np.asarray(ecg_ids).ravel()
+        missing = np.setdiff1d(ecg_ids, meta.index.to_numpy())
+        if len(missing):
+            raise ValueError(f"{len(missing)} ECG ids have no patient_id in {path}")
+        return meta.loc[ecg_ids].to_numpy()
     
     def get_real_classes(self, y):
         return self.le.inverse_transform(y)
