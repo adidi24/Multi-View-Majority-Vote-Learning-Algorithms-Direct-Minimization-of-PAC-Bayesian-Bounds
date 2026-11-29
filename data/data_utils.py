@@ -123,3 +123,27 @@ def poison_dataset(Xs_train, y_train, poison_label=1, target_label=7, target_vie
         Xs_train[target_view][idx] = poisoned_sample
 
     return Xs_train, y_train
+
+def group_split(groups, first_fraction, random_state):
+    """
+    Split row indices in two parts without splitting any group (e.g. all ECGs of a patient).
+
+    Groups are shuffled with `random_state`; whole groups are put in the first part until it holds
+    about `first_fraction` of the rows. Returns (first_indices, second_indices), each in shuffled order.
+    """
+    groups = np.asarray(groups)
+    if not 0 <= first_fraction <= 1:
+        raise ValueError("first_fraction must be in [0, 1]")
+    uniq, inverse = np.unique(groups, return_inverse=True)
+    order = np.random.RandomState(random_state).permutation(len(uniq))
+    rank = np.empty(len(uniq), dtype=int)
+    rank[order] = np.arange(len(uniq))
+    rows = np.argsort(rank[inverse], kind="stable")           # rows grouped, groups in shuffled order
+    sizes = np.bincount(inverse, minlength=len(uniq))[order]
+    target = int(len(groups) * first_fraction)
+    cum = np.cumsum(sizes)
+    n_groups = int(np.searchsorted(cum, target, side="right"))  # whole groups with cumulative size <= target
+    if n_groups < len(uniq) and abs(cum[n_groups] - target) < abs(target - (cum[n_groups - 1] if n_groups else 0)):
+        n_groups += 1                                          # closer to the target with the next group
+    cut = int(cum[n_groups - 1]) if n_groups else 0
+    return rows[:cut], rows[cut:]

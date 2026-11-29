@@ -10,6 +10,8 @@ from ..cocob_optim import COCOB
 
 from mvpb.util import uniform_distribution
 from ..tools import (renyi_divergence as rd,
+                        mv_quadratic_stat,
+                        quadratic_stat,
                         kl,
                         kl_inv,
                         klInvFunction,
@@ -33,14 +35,12 @@ def C_TND_MV(gibbs_risk, eS, ng, ne, DIV_QP, DIV_rhopi, delta=0.05):
     phi_r = (DIV_QP + DIV_rhopi + log((4.0 * sqrt(ng)) / delta)) / ng
     phi_e = (2.0*(DIV_QP + DIV_rhopi) + log((4.0 * sqrt(ne)) / delta)) / ne
     
-    r_max = kl_inv(gibbs_risk, phi_r, "MAX")
-    r_min = kl_inv(gibbs_risk, phi_r, "MIN")
+    r_max = float(kl_inv(gibbs_risk, phi_r, "MAX"))
+    r_min = float(kl_inv(gibbs_risk, phi_r, "MIN"))
     
-    e_max = kl_inv(eS, phi_e, "MAX")
-    e_min = kl_inv(eS, phi_e, "MIN")
+    e_max = float(kl_inv(eS, phi_e, "MAX"))
     
-    b = (e_max - r_min**2) / (e_max - r_min**2 + (0.5- r_max)**2)
-    return b
+    return c_tandem_value(r_max, r_min, e_max)
 
 def C_TND(gibbs_risk, eS, ng, ne, DIV_QP, delta=0.05):
     """ Majority vote C-tandem bound with inverted KL using Rényi divergence  (theorem 6.2)
@@ -59,14 +59,29 @@ def C_TND(gibbs_risk, eS, ng, ne, DIV_QP, delta=0.05):
     phi_r = (DIV_QP + log((4.0 * sqrt(ng)) / delta)) / ng
     phi_e = (2.0*DIV_QP + log((4.0 * sqrt(ne)) / delta)) / ne
     
-    r_max = kl_inv(gibbs_risk, phi_r, "MAX")
-    r_min = kl_inv(gibbs_risk, phi_r, "MIN")
+    r_max = float(kl_inv(gibbs_risk, phi_r, "MAX"))
+    r_min = float(kl_inv(gibbs_risk, phi_r, "MIN"))
     
-    e_max = kl_inv(eS, phi_e, "MAX")
-    e_min = kl_inv(eS, phi_e, "MIN")
+    e_max = float(kl_inv(eS, phi_e, "MAX"))
     
-    b = (e_max - r_min**2) / (e_max - r_min**2 + (0.5- r_max)**2)
-    return b
+    return c_tandem_value(r_max, r_min, e_max)
+
+
+def c_tandem_value(r_max, r_min, e_max):
+    """
+    Empirical C-tandem bound (e_max - r_min^2) / (e_max - r_min^2 + (1/2 - r_max)^2).
+
+    With V = e - R^2 and g = 1/2 - R, the oracle bound V / (V + g^2) increases with V and decreases
+    with g^2, so replacing g by 1/2 - r_max is only legitimate when r_max < 1/2 (the theorem assumes
+    R < 1/2). Outside this domain, or if the variance term is negative, the trivial bound 1 is returned.
+    """
+    if not (r_max < 0.5):
+        return 1.0
+    num = e_max - r_min ** 2
+    den = num + (0.5 - r_max) ** 2
+    if num < 0.0 or not den > 0.0:
+        return 1.0
+    return min(1.0, num / den)
 
 
 def compute_mv_loss(grisks_views, eS_views, posterior_Qv, posterior_rho, prior_Pv, prior_pi, ng, ne, delta, alpha=1.1, alpha_v=None):
@@ -105,11 +120,7 @@ def compute_mv_loss(grisks_views, eS_views, posterior_Qv, posterior_rho, prior_P
     emp_mv_risk = torch.sum(torch.stack(emp_risks) * softmax_posterior_rho)
     
     # Compute the empirical joint error
-    eS_v = torch.zeros((nb_views, nb_views), device=grisks_views.device)
-    for i in range(nb_views):
-        for j in range(nb_views):
-            eS_v[i, j] = torch.sum(torch.sum(eS_views[i, j]*softmax_posterior_Qv[i], dim=0) * softmax_posterior_Qv[j], dim=0)
-    eS_mv =  torch.sum(torch.sum(eS_v*softmax_posterior_rho, dim=0) * softmax_posterior_rho, dim=0)
+    eS_mv = mv_quadratic_stat(eS_views, softmax_posterior_Qv, softmax_posterior_rho)
 
     if alpha_v is not None:
         # Compute the Rényi divergences with view-specific alpha
@@ -266,7 +277,7 @@ def compute_loss(emp_risks, emp_joint_errors, posterior_Q, prior_P, ng, ne, delt
     emp_risk = torch.sum(emp_risks * softmax_posterior_Q)
     
     # Compute the empirical joint error
-    emp_joint_error = torch.sum(torch.sum(emp_joint_errors * softmax_posterior_Q, dim=0) * softmax_posterior_Q)
+    emp_joint_error = quadratic_stat(emp_joint_errors, softmax_posterior_Q)
 
     if alpha != 1:
         # Compute the Rényi divergence
@@ -356,3 +367,131 @@ def optimizeCTND_torch(emp_risks, emp_joint_errors, ng, ne, device, max_iter=100
     with torch.no_grad():
         softmax_posterior_Q = torch.softmax(posterior_Q, dim=0)
     return softmax_posterior_Q
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Experimental alternative to the log-barrier (for comparison only; optimizeCTND_mv_torch above is unchanged
+# and remains the default): Lagrange multipliers updated by the nuPI controller (Sohrabi et al., ICML 2024),
+# with the Cooper library.
+#
+# Same objective F(theta) (compute_mv_loss), same constraints as the barrier of optimizeCTND_mv_torch,
+# written g_j(theta) <= 0:
+#   g_1 = r_max - 1/2   (barrier term log_barrier(constraint_risk_max - 0.5))
+#   g_2 = e_max - 1/4   (barrier term log_barrier(constraint_joint_error_max - 0.25))
+# same primal optimizer (COCOB), same initialisation (uniform), same stopping rule. The problem solved is
+#   min_theta max_{mu >= 0}  F(theta) + sum_j mu_j g_j(theta).
+# ---------------------------------------------------------------------------------------------------------
+CTND_CONSTRAINT_NAMES = ("r_max-1/2", "e_max-1/4")
+CTND_THRESHOLDS = (0.5, 0.25)
+NUPI_DEFAULTS = dict(lr=0.1, Kp=1.0, Ki=1.0, ema_nu=0.0)
+
+
+def ctnd_constraint_residuals(r_max, e_max):
+    """Signed residuals (g_1, g_2) = (r_max - 1/2, e_max - 1/4) of the C-tandem constraints g_j <= 0."""
+    return torch.stack([r_max - CTND_THRESHOLDS[0], e_max - CTND_THRESHOLDS[1]])
+
+
+def make_ctnd_cmp(evaluate, n_constraints, device, dtype):
+    """
+    Cooper constrained minimisation problem for F and g given by `evaluate()` -> (F, g), with one
+    non-negative multiplier per constraint (Lagrangian formulation, dense multiplier initialised at 0).
+    """
+    import cooper
+
+    class CTNDMultiViewCMP(cooper.ConstrainedMinimizationProblem):
+        def __init__(self):
+            super().__init__()
+            self.ctnd = cooper.Constraint(
+                constraint_type=cooper.ConstraintType.INEQUALITY,
+                formulation_type=cooper.formulations.Lagrangian,
+                multiplier=cooper.multipliers.DenseMultiplier(num_constraints=n_constraints, device=device, dtype=dtype))
+
+        def compute_cmp_state(self):
+            loss, g = evaluate()
+            return cooper.CMPState(loss=loss, observed_constraints={self.ctnd: cooper.ConstraintState(violation=g)})
+
+    return CTNDMultiViewCMP()
+
+
+def optimizeCTND_mv_nupi_torch(grisks_views, eS_views, ng, ne, device, max_iter=1000, delta=0.05, eps=10**-9, optimize_alpha=False, alpha=1.1,
+                               nupi_kwargs=None, early_stop=True, info=None):
+    """
+    Same as optimizeCTND_mv_torch, but the constraints are handled with Lagrange multipliers updated by nuPI
+    (Cooper, simultaneous primal-dual updates: one COCOB step on theta and one nuPI step on mu per iteration,
+    mu projected on mu >= 0) instead of the log-barrier.
+    Optional dependency: `pip install cooper-optim` (tested with cooper-optim 1.0.1).
+
+    Args (in addition to those of optimizeCTND_mv_torch, without t):
+        - nupi_kwargs (dict, optional): lr, Kp, Ki, ema_nu of the nuPI dual optimizer (default NUPI_DEFAULTS).
+        - early_stop (bool, optional): stop when the Lagrangian changes by less than eps (as the barrier loop).
+        - info (dict, optional): filled with the final F (before penalisation), the residuals g_j, the
+            multipliers mu_j and the number of iterations.
+
+    Returns:
+        - tuple: (posterior_Qv, posterior_rho, alpha_v, alpha), as optimizeCTND_mv_torch.
+    """
+    import cooper
+
+    assert len(grisks_views) == len(eS_views)
+    m = len(grisks_views[0])
+    v = len(grisks_views)
+
+    # Initialisation with the uniform distribution (as optimizeCTND_mv_torch)
+    prior_Pv = [uniform_distribution(m).to(device)]*v
+    posterior_Qv = torch.nn.ParameterList([torch.nn.Parameter(prior_Pv[k].clone(), requires_grad=True).to(device) for k in range(v)])
+    for p in prior_Pv:
+        p.requires_grad = False
+
+    prior_pi = uniform_distribution(v).to(device)
+    posterior_rho = torch.nn.Parameter(prior_pi.clone(), requires_grad=True).to(device)
+    prior_pi.requires_grad = False
+
+    grisks_views = torch.from_numpy(grisks_views).to(device)
+    eS_views = torch.from_numpy(eS_views).to(device)
+
+    alpha_v = None
+    if optimize_alpha:
+        beta_v = torch.nn.Parameter(torch.zeros_like(prior_pi).to(device).requires_grad_())
+        beta = torch.nn.Parameter(torch.zeros(1).to(device).requires_grad_())
+        all_parameters = list(posterior_Qv) + [posterior_rho, beta_v, beta]
+    else:
+        all_parameters = list(posterior_Qv) + [posterior_rho]
+
+    def evaluate():
+        """F(theta) before penalisation and residuals g(theta) (the quantities the barrier is applied to)."""
+        nonlocal alpha, alpha_v
+        if optimize_alpha:
+            alpha_v = 1 + torch.exp(beta_v)
+            alpha = 1 + torch.exp(beta)
+        loss, r_max, e_max, _, _ = compute_mv_loss(grisks_views, eS_views, posterior_Qv, posterior_rho, prior_Pv, prior_pi, ng, ne, delta, alpha, alpha_v)
+        return loss, ctnd_constraint_residuals(r_max, e_max)
+
+    primal_optimizer = COCOB(all_parameters)
+    with torch.no_grad():
+        _, g0 = evaluate()
+    # the multiplier lives where the residuals are (kl_inv returns CPU tensors even when the statistics are on GPU)
+    cmp = make_ctnd_cmp(evaluate, len(CTND_THRESHOLDS), g0.device, g0.dtype)
+    kw = dict(NUPI_DEFAULTS, **(nupi_kwargs or {}))
+    dual_optimizer = cooper.optim.nuPI(cmp.dual_parameters(), lr=kw["lr"], Kp=kw["Kp"], Ki=kw["Ki"], ema_nu=kw["ema_nu"], maximize=True)
+    constrained_optimizer = cooper.optim.SimultaneousOptimizer(cmp=cmp, primal_optimizers=primal_optimizer, dual_optimizers=dual_optimizer)
+
+    prev_loss = float('inf')
+    i = -1
+    for i in range(max_iter):
+        roll = constrained_optimizer.roll()
+        lagrangian = roll.primal_lagrangian_store.lagrangian.item()
+        if early_stop and abs(prev_loss - lagrangian) <= eps:
+            print(f"\t Convergence reached after {i} iterations")
+            break
+        prev_loss = lagrangian
+
+    if info is not None:
+        with torch.no_grad():
+            F_final, g_final = evaluate()
+        info.update(method="cooper_nupi", F=float(F_final), g=[float(x) for x in g_final], constraint_names=list(CTND_CONSTRAINT_NAMES),
+                    multipliers=cmp.ctnd.multiplier.weight.detach().cpu().tolist(), iterations=i + 1, nupi=kw)
+
+    with torch.no_grad():
+        softmax_posterior_Qv = [torch.softmax(q, dim=0) for q in posterior_Qv]
+        softmax_posterior_rho = torch.softmax(posterior_rho, dim=0)
+    return softmax_posterior_Qv, softmax_posterior_rho, alpha_v, alpha

@@ -12,6 +12,8 @@ from tqdm import tqdm
 
 from mvpb.util import uniform_distribution
 from ..tools import (renyi_divergence as rd,
+                        mv_quadratic_stat,
+                        quadratic_stat,
                         kl,
                         kl_inv,
                         klInvFunction,
@@ -34,17 +36,39 @@ def Cbound_MV(gibbs_risk, disagreement, ng, nd, DIV_QP, DIV_rhopi, delta=0.05):
     """
     phi_r = (DIV_QP + DIV_rhopi + log((4.0 * sqrt(ng)) / delta)) / ng
     phi_d = (2.0*(DIV_QP + DIV_rhopi) + log((4.0 * sqrt(nd)) / delta)) / nd
-    
-    r = kl_inv(gibbs_risk, phi_r, "MAX")
-    r = min(0.5, r)
-    
-    d = kl_inv(disagreement, phi_d, "MIN")
-    d = max(0.0, d)
-    
-    cb = (1.0-((1.0-2.0*r)**2.0)/(1.0-2.0*d))
-    if(isnan(cb) or isinf(cb)):
-        cb = 1.0
+
+    r = float(kl_inv(gibbs_risk, phi_r, "MAX"))
+    d = float(kl_inv(disagreement, phi_d, "MIN"))
+    return cbound_value(r, d)
+
+
+def cbound_value(r_max, d_min):
+    """
+    Empirical C-bound 1 - (1 - 2 r_max)^2 / (1 - 2 d_min) (binary classification only).
+
+    The C-bound is only valid when the upper bound on the Gibbs risk satisfies r_max < 1/2 and the
+    denominator is positive (d_min < 1/2). Outside this domain, or if the value leaves [0, 1]
+    (which cannot happen in binary classification when both bounds hold), the trivial bound 1 is returned.
+    """
+    d_min = max(0.0, d_min)
+    if not (r_max < 0.5) or not (d_min < 0.5):
+        return 1.0
+    cb = 1.0 - ((1.0 - 2.0 * r_max) ** 2.0) / (1.0 - 2.0 * d_min)
+    if isnan(cb) or isinf(cb) or cb < 0.0 or cb > 1.0:
+        return 1.0
     return cb
+
+
+def _cbound_loss(r_max, d_min):
+    """
+    Differentiable C-bound used as optimization objective. r_max is clamped to 1/2 for the C-bound
+    value only (the log-barrier is applied by the caller on the raw r_max) and the denominator is
+    kept positive, so no NaN can appear and the graph is never detached.
+    """
+    r = torch.clamp(r_max, max=0.5)
+    d = torch.clamp(d_min, min=0.0, max=0.5 - 1e-6)
+    return 1.0 - ((1.0 - 2.0 * r) ** 2.0) / (1.0 - 2.0 * d)
+
 
 def Cbound(gibbs_risk, disagreement, ng, nd, DIV_QP, delta=0.05):
     """ Majority vote bound with inverted KL using Rényi divergence  (theorem 6.1)
@@ -62,17 +86,10 @@ def Cbound(gibbs_risk, disagreement, ng, nd, DIV_QP, delta=0.05):
     """
     phi_r = (DIV_QP + log((4.0 * sqrt(ng)) / delta)) / ng
     phi_d = (2.0*DIV_QP + log((4.0 * sqrt(nd)) / delta)) / nd
-    
-    r = kl_inv(gibbs_risk, phi_r, "MAX")
-    r = min(0.5, r)
-    
-    d = kl_inv(disagreement, phi_d, "MIN")
-    d = max(0.0, d)
-    
-    cb = (1.0-((1.0-2.0*r)**2.0)/(1.0-2.0*d))
-    if(isnan(cb) or isinf(cb)):
-        cb = 1.0
-    return cb
+
+    r = float(kl_inv(gibbs_risk, phi_r, "MAX"))
+    d = float(kl_inv(disagreement, phi_d, "MIN"))
+    return cbound_value(r, d)
 
 
 def compute_mv_loss(grisks_views, dS_views, posterior_Qv, posterior_rho, prior_Pv, prior_pi, ng, nd, delta, alpha=1.1, alpha_v=None):
@@ -112,11 +129,7 @@ def compute_mv_loss(grisks_views, dS_views, posterior_Qv, posterior_rho, prior_P
     emp_mv_risk = torch.sum(torch.stack(emp_risks) * softmax_posterior_rho)
     
     # Compute the empirical disagreement
-    dS_v = torch.zeros((nb_views, nb_views), device=grisks_views.device)
-    for i in range(nb_views):
-        for j in range(nb_views):
-            dS_v[i, j] = torch.sum(torch.sum(dS_views[i, j]*softmax_posterior_Qv[i], dim=0) * softmax_posterior_Qv[j], dim=0)
-    dS_mv =  torch.sum(torch.sum(dS_v*softmax_posterior_rho, dim=0) * softmax_posterior_rho, dim=0)
+    dS_mv = mv_quadratic_stat(dS_views, softmax_posterior_Qv, softmax_posterior_rho)
 
     # print(f"emp_mv_risk: {emp_mv_risk}, emp_disagreement: {dS_mv}")
     
@@ -145,18 +158,7 @@ def compute_mv_loss(grisks_views, dS_views, posterior_Qv, posterior_rho, prior_P
     loss_r = klinv(emp_mv_risk, phi_r, "MAX")
     loss_d = klinv(dS_mv, phi_d, "MIN")
 
-    loss_r = torch.min(torch.tensor(0.5).to(loss_r.device), loss_r)
-    loss_d = torch.max(torch.tensor(0.0).to(loss_d.device), loss_d)
-    
-    # Compute the C-bound
-    loss = (1.0-((1.0-2.0*loss_r)**2.0)/(1.0-2.0*loss_d))
-    
-    if(torch.isnan(loss) or torch.isinf(loss)):
-        loss = torch.tensor(1.0, requires_grad=True)
-    
-    # print(f"loss: {loss}------------------")
-        
-    return loss, loss_r, loss_d
+    return _cbound_loss(loss_r, loss_d), loss_r, loss_d
 
 
 def optimizeCBound_mv_torch(grisks_views, dS_views, ng, nd, device, max_iter=1000, delta=0.05, eps=10**-9, optimize_alpha=False, alpha=1.1, t=100):
@@ -231,7 +233,9 @@ def optimizeCBound_mv_torch(grisks_views, dS_views, ng, nd, device, max_iter=100
     
         # Calculating the loss
         loss, constraint_risk, constraint_dis = compute_mv_loss(grisks_views, dS_views, posterior_Qv, posterior_rho, prior_Pv, prior_pi, ng, nd, delta, alpha, alpha_v)
-        loss += log_barrier(constraint_risk-0.5) + log_barrier(constraint_dis-0.5)
+        # Barrier on the raw (unclamped) upper bound of the Gibbs risk, as in eq. (23) of the paper
+        # and in Viallard et al. (ECML 2021): it keeps a gradient when the constraint is violated.
+        loss += log_barrier(constraint_risk-0.5)
         loss.backward() # Backpropagation
     
         # torch.nn.utils.clip_grad_norm_(all_parameters, 1.0)
@@ -282,7 +286,7 @@ def compute_loss(emp_risks, emp_dis, posterior_Q, prior_P, ng, nd, delta, alpha=
     emp_risk = torch.sum(emp_risks * softmax_posterior_Q)
     
     # Compute the empirical disagreement
-    emp_disagreement = torch.sum(torch.sum(emp_dis * softmax_posterior_Q, dim=0) * softmax_posterior_Q)
+    emp_disagreement = quadratic_stat(emp_dis, softmax_posterior_Q)
 
     if alpha != 1:
         # Compute the Rényi divergence
@@ -298,16 +302,7 @@ def compute_loss(emp_risks, emp_dis, posterior_Q, prior_P, ng, nd, delta, alpha=
     loss_r = klinv(emp_risk, phi_r, "MAX")
     loss_d = klinv(emp_disagreement, phi_d, "MIN")
 
-    loss_r = torch.min(torch.tensor(0.5).to(loss_r.device), loss_r)
-    loss_d = torch.max(torch.tensor(0.0).to(loss_d.device), loss_d)
-    
-    # Compute the C-bound
-    loss = (1.0-((1.0-2.0*loss_r)**2.0)/(1.0-2.0*loss_d))
-    
-    if(torch.isnan(loss) or torch.isinf(loss)):
-        loss = torch.tensor(1.0, requires_grad=True)
-        
-    return loss, loss_r, loss_d
+    return _cbound_loss(loss_r, loss_d), loss_r, loss_d
 
 
 def optimizeCBound_torch(emp_risks, emp_dis, ng, nd, device, max_iter=1000, delta=0.05, eps=10**-9, alpha=1, t=100):
@@ -355,7 +350,8 @@ def optimizeCBound_torch(emp_risks, emp_dis, ng, nd, device, max_iter=1000, delt
     
         # Calculating the loss
         loss, constraint_risk, constraint_disagreement = compute_loss(emp_risks, emp_dis, posterior_Q, prior_P, ng, nd, delta, alpha)
-        loss += log_barrier(constraint_risk-0.5) + log_barrier(constraint_disagreement-0.5)
+        # Barrier on the raw (unclamped) upper bound of the Gibbs risk (eq. (23), Viallard et al. 2021)
+        loss += log_barrier(constraint_risk-0.5)
         loss.backward() # Backpropagation
     
         # torch.nn.utils.clip_grad_norm_(all_parameters, 1.0)

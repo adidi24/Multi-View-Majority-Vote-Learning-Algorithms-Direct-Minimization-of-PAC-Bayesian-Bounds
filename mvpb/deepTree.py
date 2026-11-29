@@ -1,10 +1,12 @@
+import os
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader,Dataset
-device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+device = torch.device(os.environ.get("MVPB_DEVICE") or ("cuda:0" if torch.cuda.is_available() else "cpu"))
 
-from tqdm.notebook import trange
+from tqdm.auto import trange
 
 from sklearn.utils.validation import check_X_y, check_array, check_is_fitted
 from sklearn.utils.multiclass import unique_labels
@@ -39,7 +41,9 @@ class DeepTree(nn.Module):
         self.n_class = n_class
 
         # used features in this tree
-        n_used_feature = int(n_in_feature * used_feature_rate)
+        if not 0 < used_feature_rate <= 1:
+            raise ValueError("used_feature_rate must be in (0, 1]")
+        n_used_feature = max(1, int(n_in_feature * used_feature_rate))
         onehot = torch.eye(n_in_feature)
         using_idx = torch.randperm(n_in_feature)[:n_used_feature]
         self.feature_mask = onehot[using_idx].T
@@ -70,7 +74,7 @@ class DeepTree(nn.Module):
         begin_idx = 1
         end_idx = 2
         for n_layer in range(0, self.depth):
-            _mu = _mu.view(batch_size, -1, 1).repeat(1, 1, 2)
+            _mu = _mu.reshape(batch_size, -1, 1)  # broadcast to both children
             _decision = decision[:, begin_idx:end_idx, :]
             _mu = _mu * _decision
             begin_idx = end_idx
@@ -83,9 +87,7 @@ class DeepTree(nn.Module):
         class_probs = torch.matmul(mu, pi)
 
         # Returning log probabilities for nll_loss
-        log_probs = F.log_softmax(class_probs, dim=1)
-
-        return log_probs
+        return class_probs.clamp_min(torch.finfo(class_probs.dtype).tiny).log()
 
     
     def get_pi(self):
@@ -124,21 +126,25 @@ class DeepNeuralDecisionForests(BaseEstimator, ClassifierMixin):
 
     """
 
-    def __init__(self, depth, n_in_feature, used_feature_rate, epochs=100, learning_rate=0.001):
+    def __init__(self, depth, n_in_feature, used_feature_rate, epochs=100, learning_rate=0.001, classes=None):
         super(DeepNeuralDecisionForests, self).__init__()
         self.depth = depth
         self.n_in_feature = n_in_feature
         self.used_feature_rate = used_feature_rate
         self.epochs = epochs
         self.learning_rate = learning_rate
+        # Classes of the whole training sample: a bootstrap sample may miss a class, the output
+        # layer must still cover every class and the labels must be mapped to output indices.
+        self.classes = classes
 
     def fit(self, X, y):
         # Check that X and y have correct shape
         X, y = check_X_y(X, y)
-        # Store the classes seen during fit
-        self.n_class = len(unique_labels(y))
-        self.X_ = torch.from_numpy(X)
-        self.y_ = torch.from_numpy(y)
+        # Store the classes (all the classes of the full sample when given)
+        self.classes_ = np.asarray(self.classes) if self.classes is not None else unique_labels(y)
+        self.n_class = len(self.classes_)
+        self.X_ = torch.from_numpy(np.asarray(X, dtype=np.float32))
+        self.y_ = torch.from_numpy(np.searchsorted(self.classes_, y).astype(np.int64))
 
         # classifier
         self.model = DeepTree(self.depth, self.n_in_feature, self.used_feature_rate, self.n_class)
@@ -147,7 +153,7 @@ class DeepNeuralDecisionForests(BaseEstimator, ClassifierMixin):
         # set up DataLoader for training set
         dataset = Dataset(self.X_, self.y_)
         loader = DataLoader(dataset, shuffle=True, batch_size=256)
-        optimizer = torch.optim.AdamW(self.model.parameters(), lr=0.001, weight_decay=0.05)
+        optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.learning_rate, weight_decay=0.05)
 
         self.model.train()
         for epoch in range(self.epochs):
@@ -167,7 +173,7 @@ class DeepNeuralDecisionForests(BaseEstimator, ClassifierMixin):
     def predict(self, X):
         check_is_fitted(self)
         X = check_array(X)
-        X_tensor = torch.from_numpy(X)
+        X_tensor = torch.from_numpy(np.asarray(X, dtype=np.float32))
         X_tensor = X_tensor.to(device)
 
         self.model.eval()
@@ -175,4 +181,4 @@ class DeepNeuralDecisionForests(BaseEstimator, ClassifierMixin):
             outputs = self.model(X_tensor)
             predicted_labels = torch.argmax(outputs, dim=1)
 
-        return predicted_labels.cpu().numpy()
+        return self.classes_[predicted_labels.cpu().numpy()]
